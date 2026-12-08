@@ -23,6 +23,7 @@ import mlx.core as mx
 
 from .request import Request, RequestOutput, SamplingParams
 from .scheduler import Scheduler, SchedulerConfig
+from .engine.base import run_blocking_startup_work, suspend_cancellation
 from .output_collector import RequestOutputCollector, RequestStreamState
 from .model_registry import get_registry
 from .mlx_streams import bind_generation_streams
@@ -36,13 +37,42 @@ def _is_stream_thread_error(error: Exception) -> bool:
     return "no Stream(" in message or "no Stream(gpu" in message
 
 
+def _clear_request_event(request_event: Optional[asyncio.Event]) -> None:
+    if request_event is not None:
+        request_event.clear()
+
+
+def _set_request_event(request_event: Optional[asyncio.Event]) -> None:
+    if request_event is not None:
+        request_event.set()
+
+
+async def _wait_for_idle_or_request(
+    request_event: Optional[asyncio.Event], timeout: float
+) -> None:
+    if timeout <= 0:
+        await asyncio.sleep(0)
+        return
+
+    if request_event is None:
+        await asyncio.sleep(timeout)
+        return
+
+    try:
+        await asyncio.wait_for(request_event.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        request_event.clear()
+
+
 @dataclass
 class EngineConfig:
     """Configuration for the engine."""
 
     model_name: str = ""
     scheduler_config: Optional[SchedulerConfig] = None
-    step_interval: float = 0.001  # 1ms between steps
+    step_interval: float = 0.1  # Idle wait when the scheduler is empty
     stream_interval: int = 1  # Tokens to batch before streaming (1=every token)
     gpu_memory_utilization: float = 0.90  # Fraction of device memory for allocation
 
@@ -117,6 +147,7 @@ class EngineCore:
         # Engine state
         self._running = False
         self._task: Optional[asyncio.Task] = None
+        self._request_event: Optional[asyncio.Event] = None
         self._start_time: Optional[float] = None
         self._steps_executed = 0
 
@@ -127,7 +158,12 @@ class EngineCore:
         if self._running:
             return
 
+        ensure_ssd_tier = getattr(self.scheduler, "ensure_ssd_tier", None)
+        if ensure_ssd_tier is not None:
+            await asyncio.to_thread(ensure_ssd_tier)
+
         self._running = True
+        self._request_event = asyncio.Event()
         self._start_time = time.time()
         self._task = asyncio.create_task(self._engine_loop())
         logger.info("Engine started")
@@ -135,22 +171,48 @@ class EngineCore:
     async def stop(self) -> None:
         """Stop the engine loop."""
         self._running = False
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        try:
+            if self._task:
+                self._task.cancel()
+                try:
+                    await self._task
+                except asyncio.CancelledError:
+                    pass
+        finally:
             self._task = None
-        # Safety net: close batch generator if _engine_loop didn't get a
-        # chance to clean up (e.g. it was never started).  The call is
-        # idempotent — _close_batch_generator checks for None.
-        self.scheduler._close_batch_generator()
+            # Safety nets for a loop that never started or whose cleanup
+            # raised. Both operations are idempotent.
+            with suspend_cancellation():
+                try:
+                    worker = getattr(self, "_external_generation_worker", None)
+                    if worker is None:
+                        self.scheduler._close_batch_generator()
+                    else:
+                        await run_blocking_startup_work(
+                            self.scheduler._close_batch_generator,
+                            executor=worker,
+                        )
+                finally:
+                    await asyncio.to_thread(self.scheduler.close_ssd_tier)
         logger.info("Engine stopped")
 
     def is_running(self) -> bool:
         """Check if engine is running."""
         return self._running
+
+    def is_healthy(self) -> bool:
+        """True unless the engine loop task exited without stop() being called.
+
+        The loop itself only breaks out on cancellation (stop()) since its
+        inner per-step try/except swallows ordinary exceptions and keeps
+        looping, so a done-but-not-stopped task means something fatal
+        escaped the loop's own cleanup (e.g. the finally block) rather than
+        a clean shutdown.
+        """
+        if not self._running:
+            return True
+        task = self._task
+        return task is None or not task.done()
 
     async def _engine_loop(self) -> None:
         """Main engine loop.
@@ -241,8 +303,8 @@ class EngineCore:
             _bind_worker_streams_once()
             self.scheduler._close_batch_generator()
 
-        step_interval = self.config.step_interval
         stream_interval = self.config.stream_interval
+        step_interval = self.config.step_interval
         use_simple_streaming = stream_interval == 1
 
         # Emergency memory pressure threshold — dynamic based on gpu_memory_utilization
@@ -260,14 +322,18 @@ class EngineCore:
             while self._running:
                 try:
                     if self.scheduler.has_requests():
+                        _clear_request_event(getattr(self, "_request_event", None))
                         if use_worker_thread:
                             try:
                                 output = await loop.run_in_executor(
                                     worker, _step_on_worker
                                 )
                             except Exception as e:
+                                # Only an internally created worker may be
+                                # abandoned. A supplied worker owns the model.
                                 if (
                                     _is_stream_thread_error(e)
+                                    and owns_worker
                                     and not stream_thread_fallback_used
                                 ):
                                     await loop.run_in_executor(
@@ -303,12 +369,22 @@ class EngineCore:
                                     if use_simple_streaming:
                                         collector.put(req_output)
                                     else:
+                                        # Always put so the collector accumulates
+                                        # every step's new_text; only *release*
+                                        # (notify) on the interval boundary or on
+                                        # finish. Gating the put instead would drop
+                                        # the in-between tokens' text entirely.
                                         state = states.get(rid)
-                                        if state and state.should_send(
-                                            req_output.completion_tokens,
-                                            req_output.finished,
-                                        ):
-                                            collector.put(req_output)
+                                        send = (
+                                            state.should_send(
+                                                req_output.completion_tokens,
+                                                req_output.finished,
+                                            )
+                                            if state
+                                            else True
+                                        )
+                                        collector.put(req_output, notify=send)
+                                        if send and state:
                                             state.mark_sent(
                                                 req_output.completion_tokens
                                             )
@@ -333,8 +409,11 @@ class EngineCore:
                             # making the server unresponsive to all HTTP requests.
                             await asyncio.sleep(0)
                     else:
-                        # No work, yield control
-                        await asyncio.sleep(step_interval)
+                        # No work; wait longer than the active loop but wake
+                        # immediately when add_request signals new work.
+                        await _wait_for_idle_or_request(
+                            getattr(self, "_request_event", None), step_interval
+                        )
 
                 except asyncio.CancelledError:
                     raise
@@ -350,10 +429,15 @@ class EngineCore:
                 else:
                     self.scheduler._close_batch_generator()
             finally:
-                # Only tear down a worker this loop created. A caller-supplied
-                # one owns the loaded model and outlives the engine loop.
-                if owns_worker:
-                    worker.shutdown(wait=True)
+                # Close the SSD writer before joining the worker so any
+                # queued spills flush while the engine is still alive.
+                try:
+                    await asyncio.to_thread(self.scheduler.close_ssd_tier)
+                finally:
+                    # Only tear down a worker this loop created. A caller-supplied
+                    # one owns the loaded model and outlives the engine loop.
+                    if owns_worker:
+                        worker.shutdown(wait=True)
 
     async def add_request(
         self,
@@ -400,24 +484,49 @@ class EngineCore:
         )
         self._finished_events[request_id] = asyncio.Event()
 
-        # Add to scheduler
-        self.scheduler.add_request(request)
+        # Prefix-cache lookup can reconstruct, trim, or dequantize MLX arrays.
+        # Keep that work on the same thread that owns the text model. Standalone
+        # EngineCore callers without a supplied worker retain inline admission.
+        worker = getattr(self, "_external_generation_worker", None)
+        try:
+            if worker is None:
+                self.scheduler.add_request(request)
+            else:
+                await run_blocking_startup_work(
+                    lambda: self.scheduler.add_request(request), executor=worker
+                )
+        except asyncio.CancelledError:
+            self.scheduler.abort_request(request_id)
+            self._cleanup_request_tracking(request_id)
+            _set_request_event(getattr(self, "_request_event", None))
+            raise
+        except BaseException:
+            self.scheduler.abort_request(request_id)
+            self._cleanup_request_tracking(request_id)
+            _set_request_event(getattr(self, "_request_event", None))
+            raise
+        _set_request_event(getattr(self, "_request_event", None))
 
         return request_id
 
     async def abort_request(self, request_id: str) -> bool:
         """Abort a request."""
         result = self.scheduler.abort_request(request_id)
-        self._cleanup_request(request_id)
+        self._cleanup_request_tracking(request_id)
+        _set_request_event(getattr(self, "_request_event", None))
         return result
 
-    def _cleanup_request(self, request_id: str) -> None:
-        """Clean up request tracking."""
+    def _cleanup_request_tracking(self, request_id: str) -> None:
+        """Drop async output state without racing scheduler-owned cleanup."""
         collector = self._output_collectors.pop(request_id, None)
         if collector:
             collector.clear()
         self._stream_states.pop(request_id, None)
         self._finished_events.pop(request_id, None)
+
+    def _cleanup_request(self, request_id: str) -> None:
+        """Clean up request tracking after scheduler processing is complete."""
+        self._cleanup_request_tracking(request_id)
         self.scheduler.remove_finished_request(request_id)
 
     async def stream_outputs(
@@ -805,6 +914,10 @@ class AsyncEngineCore:
     def get_cache_stats(self) -> Optional[Dict[str, Any]]:
         """Get prefix cache statistics."""
         return self.engine.get_cache_stats()
+
+    def is_healthy(self) -> bool:
+        """Check whether the wrapped engine's loop task is still alive."""
+        return self.engine.is_healthy()
 
     def save_cache_to_disk(self, cache_dir: str) -> bool:
         """Save prefix cache to disk."""
